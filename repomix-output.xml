@@ -1,0 +1,589 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+.gitignore
+agent/__init__.py
+agent/cache.py
+agent/database.py
+agent/graph.py
+agent/model.py
+agent/nodes.py
+agent/tools.py
+database/Chinook.db
+graph.png
+main.py
+requirements.txt
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path=".gitignore">
+
+</file>
+
+<file path="agent/__init__.py">
+
+</file>
+
+<file path="agent/cache.py">
+
+</file>
+
+<file path="agent/database.py">
+import pathlib
+import requests
+import sqlite3
+
+# Configure the database
+
+url = "https://storage.googleapis.com/benchmarks-artifacts/chinook/Chinook.db"
+local_path = pathlib.Path("database/Chinook.db")
+
+if local_path.exists():
+    print(f"{local_path} already exists, skipping download.")
+else:
+    response = requests.get(url, timeout=60)
+    if response.status_code == 200:
+        local_path.write_bytes(response.content)
+        print(f"File downloaded and saved as {local_path}")
+    else:
+        print(f"Failed to download the file. Status code: {response.status_code}")
+
+# Connect to the database and verify
+con = sqlite3.connect("database/Chinook.db")
+cursor = con.cursor()
+
+cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+tables = [row[0] for row in cursor.fetchall() if not row[0].startswith("sqlite_")]
+
+print("Dialect: sqlite")
+print(f"Available tables: {tables}")
+
+cursor.execute("SELECT * FROM Artist LIMIT 5;")
+print(f"Sample output: {cursor.fetchall()}")
+con.close()
+</file>
+
+<file path="agent/graph.py">
+from typing import Literal
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.checkpoint.memory import InMemorySaver
+
+
+from agent.nodes import(
+  list_tables,
+  call_get_schema,
+  get_schema_node,
+  generate_query,
+  run_query_node,
+)
+
+#Implement the agent with human-in-the-loop
+def should_continue(state : MessagesState) -> Literal["__end__", "run_query"]:
+  
+  """
+  Conditional edge - decides what happens after generate_query.
+  If LLM made a tool call -> go to check query
+  If LLM responded in plain text -> go to END
+  """
+
+  messages = state['messages']
+  last_message = messages[-1]
+  if not last_message.tool_calls:
+    return END
+  else:
+    return "run_query"
+  
+def build_graph():
+
+  """
+  Assembles all nodes and edges into the final graph.
+  Now included checkpointer to support pause and resume.
+  """
+
+  builder = StateGraph(MessagesState)
+
+  #Add all nodes
+  builder.add_node(list_tables)
+  builder.add_node(call_get_schema)
+  builder.add_node(get_schema_node,"get_schema")
+  builder.add_node(generate_query)
+  builder.add_node(run_query_node,"run_query")
+
+  #Add edges(fixed order)
+  builder.add_edge(START, "list_tables")
+  builder.add_edge("list_tables", "call_get_schema")
+  builder.add_edge("call_get_schema","get_schema")
+  builder.add_edge("get_schema", "generate_query")
+
+  #Conditional edge (branches are based on should_continue)- go to run_query or END
+  builder.add_conditional_edges("generate_query",should_continue)
+
+  # After running query go back to generate_query
+  builder.add_edge("run_query","generate_query")
+
+  #Checkpointer required for pause and resume
+  checkpointer = InMemorySaver()
+  agent = builder.compile(checkpointer = checkpointer)
+  
+
+  return agent
+</file>
+
+<file path="agent/model.py">
+import os
+from dotenv import load_dotenv
+from langchain.chat_models import init_chat_model
+
+
+# Load environment variables from .env file
+load_dotenv()
+
+#Select LLM
+model = init_chat_model("groq:llama-3.3-70b-versatile")
+</file>
+
+<file path="agent/nodes.py">
+from typing import Literal
+from langchain.messages import AIMessage
+from langgraph.graph import  MessagesState
+from langgraph.prebuilt import ToolNode
+from agent.tools import tools, tool
+from agent.model import model
+from langgraph.types import interrupt
+from langchain_core.runnables import RunnableConfig
+
+
+#Define application steps
+
+#tool nodes to wrap tools so the graph can execute them
+get_schema_tool = next(tool for tool in tools if tool.name =='sql_db_schema')
+get_schema_node = ToolNode([get_schema_tool],name = 'get_schema')
+
+run_query_tool = next(tool for tool in tools if tool.name == "sql_db_query")
+
+# Wrap sql_db_query with a human interrupt step before execution
+@tool(
+    run_query_tool.name,
+    description = run_query_tool.description,
+    args_schema = run_query_tool.args_schema,
+)
+
+def run_query_tool_with_interrupt(config:RunnableConfig, **tool_input):
+    
+    """
+    Pauses graph and waits for human to accept, edit, or give feedback on the SQL query.
+    """
+    
+    request  = {
+      "action":run_query_tool.name,
+      "args": tool_input,
+      "description": "Please review the SQL query before execution",
+    }
+
+    #Graph pauses here and waits for human input
+
+    response = interrupt([request])
+
+    # If Human said ok - run query 
+    if response["type"] == "accept":
+      tool_response = run_query_tool.invoke(tool_input, config)
+    
+    #If human edited the query - run their version
+
+    elif response['type'] == "edit":
+      tool_input = response["args"]["args"]
+      tool_response = run_query_tool.invoke(tool_input, config)
+    
+    # Human gave feedback - send it back to LLM instead of running
+
+    elif response["type"] == "response":
+      tool_response =f"User feedback: {response['args']}"
+    
+    else:
+      raise ValueError(f"Unsupported response type: {response['type']}")
+    
+    return tool_response
+
+# Use interrupt version instead of original run_query_tool
+run_query_node = ToolNode([run_query_tool_with_interrupt], name = 'run_query')
+
+
+
+def list_tables(state : MessagesState):
+
+  """
+  First node to run. Forces a call to sql_db_list_tables without asking the LLM - we always want this to run first.
+  """
+
+  tool_call = {
+    "name": "sql_db_list_tables",
+    "args":{},
+    "id":"abc123",
+    "type":"tool_call"
+  }
+
+  tool_call_message = AIMessage(content = "", tool_calls = [tool_call])
+  list_tables_tool = next(tool for tool in tools if tool.name == "sql_db_list_tables")
+  tool_message = list_tables_tool.invoke(tool_call)
+  response = AIMessage(f"Available tables: {tool_message.content}")
+
+  return {"messages": [tool_call_message, tool_message, response]}
+
+def call_get_schema(state:MessagesState):
+
+  """
+  Forces the LLM to call sql_db_schema.
+  LLM decides which tables to get schema for based on the question.
+  """
+  system_message = {
+        "role": "system",
+        "content": "You must call the sql_db_schema tool with ALL tables that might be needed to answer the user's question. Include related tables too. Pass them as a comma-separated string. Only call the tool, do not respond with text."
+    }
+  
+  llm_with_tools = model.bind_tools([get_schema_tool], tool_choice = "any")
+  response = llm_with_tools.invoke([system_message]+state['messages'])
+  return {'messages':[response]}
+
+#system prompt for generate query node
+
+generate_query_system_prompt = """
+You are an agent designed to interact with a SQL database.
+Given an input question, create a syntatically correct {dialect} query to run,
+then look at the results of the query and return the answer. Unless the user 
+specifies a specific number of examples they wish to obtain, always limit your 
+query to at most {top_k} results.
+
+You can order the results by a relevant column to return the most interesting
+examples in the database. Never query for all the columns from a specific table, 
+only ask for relevant columns from the given table.
+
+DO NOT make any DML statements (INSERT, UPDATE, DELETE, DROP, etc.) to the database.
+""".format(dialect = "sqlite", top_k = 5)
+
+def generate_query(state : MessagesState):
+
+  """
+  LLM reads the conversation so far (tables + schema ) and 
+  generates a SQL query to answer the user's question.
+  """
+
+  system_message = {
+    "role":"system",
+    "content" : generate_query_system_prompt,
+  }
+  llm_with_tools = model.bind_tools([run_query_tool])
+  response = llm_with_tools.invoke([system_message] + state["messages"])
+  
+  return {"messages":[response]}
+
+# system query for check_query node
+check_query_system_prompt = """
+
+You are a SQL expert with a strong attention to detail.
+Double check the {dialect} query for common mistakes, including:
+- Using NOT IN with NULL values
+- Using UNION WHEN UNION ALL should have been used
+- Using BETWEEN for exclusive ranges
+- Data type mismatch in predicates
+- Properly quoting identifiers
+- Using the correct number of arguments for functions
+- Casting to the correct data type
+- Using the proper columns for joins
+
+If there are any of the above mistakes, rewrite the query. If there are no mistakes, just reproduce the original query.
+
+You will call the appropriate tool to execute the query after running this check.
+
+""".format(dialect = "sqlite")
+
+def check_query(state: MessagesState):
+
+  """
+  LLM double checks the generated SQL query for mistakes before it gets executed.
+  """
+  system_message = {
+
+    "role": "system",
+    "content" :check_query_system_prompt + "\nYou must call the sql_db_query tool with the corrected or original query. Only call the tool, donot respond with text."
+
+  }
+  tool_call = state["messages"][-1].tool_calls[0]
+  user_message = {"role":"user", "content": tool_call["args"]["query"]}
+  llm_with_tools = model.bind_tools([run_query_tool], tool_choice = "any")
+  response = llm_with_tools.invoke([system_message, user_message])
+  response.id = state['messages'][-1].id
+
+  return {"messages":[response]}
+</file>
+
+<file path="agent/tools.py">
+import sqlite3
+from langchain.tools import tool
+
+# Step 3: Add tools for database interactions
+
+@tool
+def sql_db_list_tables() -> str:
+    """Input is an empty string, output is a comma-separated list of tables in the database."""
+    con = sqlite3.connect("database/Chinook.db")
+    try:
+        cursor = con.cursor()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+        tables = [
+            row[0]
+            for row in cursor.fetchall()
+            if not row[0].startswith("sqlite_")
+        ]
+        return ", ".join(tables)
+    finally:
+        con.close()
+
+
+@tool
+def sql_db_schema(table_names: str) -> str:
+    """Input to this tool is a comma-separated list of tables, output is the schema and sample rows for those tables.
+    Be sure that the tables actually exist by calling sql_db_list_tables first!
+    Example Input: table1, table2, table3"""
+    con = sqlite3.connect("database/Chinook.db")
+    try:
+        cursor = con.cursor()
+        cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
+        valid_tables = {
+            row[0] for row in cursor.fetchall() if not row[0].startswith("sqlite_")
+        }
+        results = []
+        for table in table_names.split(","):
+            table = table.strip()
+            if table not in valid_tables:
+                results.append(
+                    f"Error: table_names {{{table!r}}} not found in database"
+                )
+                continue
+            cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?;",
+                (table,),
+            )
+            schema_row = cursor.fetchone()
+            if schema_row:
+                results.append(schema_row[0])
+                try:
+                    quoted_table = '"' + table.replace('"', '""') + '"'
+                    cursor.execute(f"SELECT * FROM {quoted_table} LIMIT 3;")
+                    rows = cursor.fetchall()
+                    if rows:
+                        col_names = [description[0] for description in cursor.description]
+                        results.append(
+                            f"/*\n3 rows from {table} table:\n"
+                            + "\t".join(col_names)
+                            + "\n"
+                            + "\n".join(
+                                "\t".join(str(x) for x in row) for row in rows
+                            )
+                            + "\n*/"
+                        )
+                except Exception as e:
+                    results.append(f"Error fetching sample rows: {e}")
+        return "\n\n".join(results)
+    finally:
+        con.close()
+
+
+@tool
+def sql_db_query(query: str) -> str:
+    """Input to this tool is a detailed and correct SQL query, output is a result from the database.
+    If the query is not correct, an error message will be returned.
+    If an error is returned, rewrite the query, check the query, and try again.
+    If you encounter an issue with Unknown column 'xxxx' in 'field list', use sql_db_schema to query the correct table fields."""
+    con = sqlite3.connect("database/Chinook.db")
+    try:
+        cursor = con.cursor()
+        cursor.execute(query)
+        res = cursor.fetchall()
+        return str(res)
+    except Exception as e:
+        return f"Error: {e}"
+    finally:
+        con.close()
+
+
+tools = [sql_db_list_tables, sql_db_schema, sql_db_query]
+</file>
+
+<file path="main.py">
+import json 
+from agent.graph import build_graph
+import pathlib
+from langgraph.types import Command
+
+#Build the agent
+agent = build_graph()
+
+#Save graph visualization to a file
+pathlib.Path("graph.png").write_bytes(agent.get_graph().draw_mermaid_png())
+print("Graph saved to graph.png")
+print("\nType 'exit' to quit\n")
+
+# Config required for checkpointer to save and resume state
+# thread_id identifies this conversation session
+config = {"configurable":{
+  "thread_id":1
+}}
+
+#Invoke the agent 
+
+# Keep asking questions until user types 'exit'
+while True:
+  question = input("\nAsk a question about the database:")
+
+  if question.lower() == "exit":
+    print('Bye!!!!')
+    break
+
+  print(f"\nQuestion:{question}\n")
+  print("-"*50)
+
+  #Stream the agent until it hits interrupt or finishes
+  for step in agent.stream(
+    {
+      "messages":[{
+        "role":"user",
+        "content":question
+      }]
+    },
+    config,
+    stream_mode = "values",
+  ):
+    step['messages'][-1].pretty_print()
+    
+  #Check if agent is paused at an interrupt
+  state = agent.get_state(config)
+
+  if state.next:
+    #Show the SQL query that needs review
+    interrupt_data = state.tasks[0].interrupts[0].value[0]
+
+    print("\n" + "=" * 50)
+    print("AGENT PAUSED - Review this SQL query:")
+    print(f"\n{interrupt_data['args']['query']}\n")
+    print("Options: 'accept' / 'edit' / 'response'")
+    print("=" * 50)
+
+    user_choice = input("\nYour choice:").strip().lower()
+
+    if user_choice == "accept":
+        # Run query as it is
+        resume_command = Command(resume = {"type":"accept"})
+
+    elif user_choice == "edit":
+      #User provided corrected query
+      new_query = input("Enter your corrected query: ").strip()
+      resume_command = Command(resume = {
+        "type":"edit",
+        "args":{
+          "args":{
+            "query": new_query
+          }
+        }
+      })
+    
+    elif user_choice == "response":
+      #User gives feedback which is sent to LLM
+      feedback = input("Enter your feedback: ").strip()
+      resume_command = Command(resume = {
+        "type":"response",
+        "args":feedback
+      })
+
+    else:
+          print("Invalid choice, accept by default.")
+          resume_command = Command(resume={"type": "accept"})
+
+    # Resume the agent with user's decision
+    print("\n" + '-' * 50)
+    for step in agent.stream(resume_command, config, stream_mode="values"):
+        step["messages"][-1].pretty_print()
+
+    # Keep handling interrupts until agent fully finishes
+    while True:
+        state = agent.get_state(config)
+        if not state.next:
+            break
+
+        # Agent paused again - show new query for review
+        interrupt_data = state.tasks[0].interrupts[0].value[0]
+        print("\n" + "=" * 50)
+        print("AGENT PAUSED - Review this SQL query:")
+        print(f"\n{interrupt_data['args']['query']}\n")
+        print("Options: 'accept' / 'edit' / 'response'")
+        print("=" * 50)
+
+        user_choice = input("\nYour choice:").strip().lower()
+
+        if user_choice == "accept":
+            resume_command = Command(resume={"type": "accept"})
+        elif user_choice == "edit":
+            new_query = input("Enter your corrected query: ").strip()
+            resume_command = Command(resume={"type": "edit", "args": {"args": {"query": new_query}}})
+        elif user_choice == "response":
+            feedback = input("Enter your feedback: ").strip()
+            resume_command = Command(resume={"type": "response", "args": feedback})
+        else:
+            print("Invalid choice, accepting by default.")
+            resume_command = Command(resume={"type": "accept"})
+
+        for step in agent.stream(resume_command, config, stream_mode="values"):
+            step["messages"][-1].pretty_print()
+</file>
+
+<file path="requirements.txt">
+langchain
+langgraph
+langchain-community
+langchain-groq
+python-dotenv
+requests
+langsmith
+</file>
+
+</files>

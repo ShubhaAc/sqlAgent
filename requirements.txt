@@ -1,0 +1,7 @@
+langchain
+langgraph
+langchain-community
+langchain-groq
+python-dotenv
+requests
+langsmith
